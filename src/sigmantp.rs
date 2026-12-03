@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 SigmaOS Contributors
 
 //! SigmaNTP - System NTP Client
 //!
-//! SigmaNTP provides system NTP client functionality for SigmaOS, inspired by ntpd/chrony from Linux.
+//! SigmaNTP provides system NTP client functionality for SigmaOS, SigmaOS-native component
 
 extern crate alloc;
 

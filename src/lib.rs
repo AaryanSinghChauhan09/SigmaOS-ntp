@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! SigmaOS-ntp: ntp component model.
 //!
 //! Real implementation: ntp_items, events, validation, deterministic storage.
