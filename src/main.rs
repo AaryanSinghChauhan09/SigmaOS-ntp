@@ -1,20 +1,18 @@
-//! SigmaOS-ntp — CLI over the persistent ntp-item store.
+//! SigmaOS-ntp CLI — NTP client over the real SNTP backend.
 //!
-//! Commands:
-//!   ntp-item add <id> <name> [kind] [detail]
-//!   ntp-item list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   ntp servers                  List configured servers
+//!   ntp add <addr> [port N] [prefer]
+//!   ntp remove <addr> [port N]
+//!   ntp query <addr> [port N]    One-shot SNTP query (offset/delay/stratum)
+//!   ntp sync                     Query all servers, step clock to best
+//!   ntp status                   Client/server state after sync
+//!   ntp conf                     Print the generated conf
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_NTP_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/ntp.db`.
+//! Env: SIGMAOS_NTP_CONF (default /etc/ntp.conf).
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use ntp::{Event, Ntp, NtpItem};
+use ntp::{client_from_entries, sntp_query, NtpStore, ServerEntry};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-ntp: {msg}");
@@ -23,142 +21,180 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sigmaos-ntp [--store PATH] <command>\n\
+        "usage: sigmaos-ntp <command>\n\
          \n\
          commands:\n\
-         \x20 ntp-item add <id> <name> [kind] [detail]\n\
-         \x20 ntp-item list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
+         \x20 servers\n\
+         \x20 add <addr> [port N] [prefer]\n\
+         \x20 remove <addr> [port N]\n\
+         \x20 query <addr> [port N]\n\
+         \x20 sync\n\
+         \x20 status\n\
+         \x20 conf"
     );
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_NTP_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/ntp.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/ntp.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("ntp.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
+fn store() -> NtpStore {
+    NtpStore::system()
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn entries() -> Result<Vec<ServerEntry>, ExitCode> {
+    store().list().map_err(fail)
+}
+
+fn parse_add_args(args: &[String]) -> Result<ServerEntry, String> {
+    let addr = args.first().ok_or("missing address")?.clone();
+    let mut port = 123u16;
+    let mut prefer = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "port" => {
+                port = args
+                    .get(i + 1)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("port requires a number")?;
+                i += 2;
+            }
+            "prefer" => {
+                prefer = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown option {other:?}")),
+        }
+    }
+    Ok(ServerEntry {
+        address: addr,
+        port,
+        prefer,
+    })
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match Ntp::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "ntp-item" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_ntp_item(NtpItem {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    let store = store();
+    match args[0].as_str() {
+        "servers" => match entries() {
+            Ok(list) => {
+                if list.is_empty() {
+                    println!("(no servers configured)");
                 }
-            }
-            Some("list") => {
-                for it in store.ntp_items() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+                for e in &list {
+                    println!(
+                        "{}\tport {}{}",
+                        e.address,
+                        e.port,
+                        if e.prefer { "\tprefer" } else { "" }
+                    );
                 }
+                ExitCode::SUCCESS
             }
-            _ => usage(),
+            Err(c) => c,
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+        "conf" => match std::fs::read_to_string(store.conf_path()) {
+            Ok(c) => {
+                print!("{c}");
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                println!("# (no servers configured)");
+                ExitCode::SUCCESS
             }
-            _ => usage(),
+            Err(e) => fail(e),
         },
-        "stats" => {
-            println!("ntp-items: {}", store.ntp_item_count());
-            println!("events: {}", store.event_count());
+        "add" => match parse_add_args(&args[1..]) {
+            Ok(entry) => match store.add(&entry) {
+                Ok(()) => {
+                    println!("added {}:{}", entry.address, entry.port);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            },
+            Err(e) => fail(e),
+        },
+        "remove" => {
+            let Some(addr) = args.get(1) else {
+                return fail("usage: remove <addr> [port N]");
+            };
+            let port: u16 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(123);
+            match store.remove(addr, port) {
+                Ok(true) => {
+                    println!("removed {addr}:{port}");
+                    ExitCode::SUCCESS
+                }
+                Ok(false) => fail(format!("server {addr}:{port} not found")),
+                Err(e) => fail(e),
+            }
+        }
+        "query" => {
+            let Some(addr) = args.get(1) else {
+                return fail("usage: query <addr> [port N]");
+            };
+            let port: u16 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(123);
+            match sntp_query(addr, port) {
+                Ok(r) => {
+                    println!(
+                        "{} offset={:+}ms delay={}ms stratum={}",
+                        addr, r.offset_ms, r.delay_ms, r.stratum
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(format!("{addr}:{port}: {e}")),
+            }
+        }
+        "sync" => {
+            let list = match entries() {
+                Ok(l) => l,
+                Err(c) => return c,
+            };
+            if list.is_empty() {
+                return fail("no servers configured");
+            }
+            let mut client = client_from_entries(&list);
+            match client.sync_time() {
+                Ok(()) => {
+                    let mut best: Option<(&ntp::NtpServer, i64)> = None;
+                    for s in client.list_servers() {
+                        if s.state == ntp::NtpServerState::Peer {
+                            let score = s.offset.abs();
+                            if best.is_none_or(|(_, b)| score < b) {
+                                best = Some((s, score));
+                            }
+                        }
+                    }
+                    if let Some((s, _)) = best {
+                        println!(
+                            "synced via {} offset={:+}ms stratum={}",
+                            s.address, s.offset, s.stratum
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "status" => {
+            let list = match entries() {
+                Ok(l) => l,
+                Err(c) => return c,
+            };
+            if list.is_empty() {
+                println!("no servers configured");
+                return ExitCode::FAILURE;
+            }
+            let client = client_from_entries(&list);
+            for s in client.list_servers() {
+                println!(
+                    "{}\t{}\tport {}\tstate {}",
+                    s.server_id, s.address, s.port, s.state
+                );
+            }
+            ExitCode::SUCCESS
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }

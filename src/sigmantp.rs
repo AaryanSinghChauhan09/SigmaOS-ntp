@@ -430,13 +430,16 @@ fn unix_now_ticks() -> NtpTicks {
 }
 
 fn read_ntp_ts(b: &[u8], off: usize) -> NtpTicks {
-    let secs = i32::from_be_bytes(b[off..off + 4].try_into().unwrap()) as i64;
+    // NTP timestamp seconds are UNSIGNED 32-bit (RFC 5905) — values past
+    // 2^31 are normal (NTP seconds passed int32 range in 2036, and the
+    // 1900 epoch offset already puts "now" above 2^31).
+    let secs = u32::from_be_bytes(b[off..off + 4].try_into().unwrap()) as i128;
     let frac = u32::from_be_bytes(b[off + 4..off + 8].try_into().unwrap()) as i128;
-    ((secs as i128) << 32) | frac
+    (secs << 32) | frac
 }
 
 fn write_ntp_ts(b: &mut [u8], off: usize, ticks: NtpTicks) {
-    let secs = (ticks >> 32) as i32;
+    let secs = (ticks >> 32) as u32;
     let frac = (ticks & 0xFFFF_FFFF) as u32;
     b[off..off + 4].copy_from_slice(&secs.to_be_bytes());
     b[off + 4..off + 8].copy_from_slice(&frac.to_be_bytes());
@@ -451,18 +454,24 @@ pub fn sntp_query(address: &str, port: u16) -> Result<SntpReply, String> {
     use std::time::Duration;
 
     let timeout = Duration::from_secs(3);
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("bind: {e}"))?;
-    sock.set_read_timeout(Some(timeout))
-        .map_err(|e| format!("set timeout: {e}"))?;
-    sock.set_write_timeout(Some(timeout))
-        .map_err(|e| format!("set timeout: {e}"))?;
-
+    // Resolve first so we can bind a socket in the destination's address
+    // family — hostnames may resolve to IPv6.
     let dest_str = format!("{address}:{port}");
     let dest = dest_str
         .to_socket_addrs()
         .map_err(|e| format!("resolve {dest_str}: {e}"))?
         .next()
         .ok_or_else(|| format!("no address for {dest_str}"))?;
+    let bind_addr: &str = if dest.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let sock = std::net::UdpSocket::bind(bind_addr).map_err(|e| format!("bind: {e}"))?;
+    sock.set_read_timeout(Some(timeout))
+        .map_err(|e| format!("set timeout: {e}"))?;
+    sock.set_write_timeout(Some(timeout))
+        .map_err(|e| format!("set timeout: {e}"))?;
 
     // Build request: version 3, mode 3 (client), transmit timestamp set.
     let mut req = [0u8; NTP_PACKET_LEN];

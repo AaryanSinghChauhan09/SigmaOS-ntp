@@ -1,243 +1,297 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-ntp: ntp component model.
+//! SigmaOS-ntp: NTP client configuration and SNTP synchronization.
 //!
-//! Real implementation: ntp_items, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Wraps the real SNTP client in [`sigmantp`] with an ntpd/chrony-style
+//! `server <addr> [port N]` configuration file (Debian `ntp.conf` /
+//! chrony `sources` conventions). The store persists only server
+//! definitions; runtime offsets/strata live in the client.
 
-/// NTP client module.
+/// Real SNTP (RFC 4330) client: UDP/123 queries, offset/delay math,
+/// clock stepping via `date`.
 pub mod sigmantp;
 
-use std::collections::BTreeMap;
-use std::fmt;
+pub use sigmantp::{sntp_query, NtpServer, NtpServerState, SigmaNTP, SntpReply};
 
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// One `server` directive from the config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NtpItem {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+pub struct ServerEntry {
+    pub address: String,
+    pub port: u16,
+    /// Optional `prefer` flag (chrony-style hint; informational only).
+    pub prefer: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum NtpError {
-    EmptyNtpItemName,
-    DuplicateNtpItem(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for NtpError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyNtpItemName => write!(f, "ntp_item name must not be empty"),
-            Self::DuplicateNtpItem(id) => write!(f, "duplicate ntp_item {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+/// Parse ntp.conf-style text into server entries.
+///
+/// Recognized directives: `server <addr> [port N] [prefer]`,
+/// `pool <addr> [port N]` (treated identically — SigmaOS resolves
+/// pools upstream), comments (`#`) and blank lines skipped.
+pub fn parse_conf(text: &str) -> Vec<ServerEntry> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
         }
-    }
-}
-
-impl std::error::Error for NtpError {}
-
-pub struct Ntp {
-    pub name: String,
-    ntp_items: BTreeMap<String, NtpItem>,
-    events: BTreeMap<String, Event>,
-}
-
-impl Ntp {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            ntp_items: BTreeMap::new(),
-            events: BTreeMap::new(),
+        let mut it = line.split_whitespace();
+        let directive = it.next().unwrap_or("");
+        if directive != "server" && directive != "pool" {
+            continue;
         }
-    }
-
-    pub fn add_ntp_item(&mut self, item: NtpItem) -> Result<(), NtpError> {
-        if item.name.trim().is_empty() {
-            return Err(NtpError::EmptyNtpItemName);
-        }
-        let id = item.id.clone();
-        if self.ntp_items.contains_key(&id) {
-            return Err(NtpError::DuplicateNtpItem(id.clone()));
-        }
-        self.ntp_items.insert(id, item);
-        Ok(())
-    }
-
-    pub fn ntp_item_count(&self) -> usize {
-        self.ntp_items.len()
-    }
-
-    pub fn get_ntp_item(&self, id: &str) -> Option<&NtpItem> {
-        self.ntp_items.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), NtpError> {
-        if event.subject.trim().is_empty() {
-            return Err(NtpError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn ntp_items(&self) -> impl Iterator<Item = &NtpItem> {
-        self.ntp_items.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.ntp_items.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, NtpError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(NtpError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || NtpError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_ntp_item(NtpItem {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+        let Some(addr) = it.next() else { continue };
+        let mut port = 123u16;
+        let mut prefer = false;
+        let mut rest: Vec<&str> = it.collect();
+        // Options may appear in any order.
+        let mut i = 0;
+        while i < rest.len() {
+            match rest[i] {
+                "port" => {
+                    if let Some(p) = rest.get(i + 1).and_then(|s| s.parse().ok()) {
+                        port = p;
+                        i += 2;
+                        continue;
+                    }
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
+                "prefer" => {
+                    prefer = true;
+                    i += 1;
+                    continue;
                 }
-                _ => return Err(bad()),
+                _ => {}
             }
+            i += 1;
         }
-        Ok(store)
+        rest.clear();
+        out.push(ServerEntry {
+            address: addr.to_string(),
+            port,
+            prefer,
+        });
     }
+    out
+}
+
+/// Render server entries back to conf text.
+pub fn render_conf(entries: &[ServerEntry]) -> String {
+    let mut out = String::from(
+        "# SigmaOS NTP configuration\n\
+         # Managed by sigmaos-ntp; do not edit by hand.\n",
+    );
+    for e in entries {
+        out.push_str(&format!("server {}", e.address));
+        if e.port != 123 {
+            out.push_str(&format!(" port {}", e.port));
+        }
+        if e.prefer {
+            out.push_str(" prefer");
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Validate a server address/hostname shape (no whitespace, sane length).
+pub fn valid_server_addr(addr: &str) -> bool {
+    !addr.is_empty()
+        && addr.len() <= 253
+        && addr
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+}
+
+/// Persistent store for the NTP server list.
+pub struct NtpStore {
+    conf_path: PathBuf,
+}
+
+impl NtpStore {
+    pub fn new(conf_path: impl Into<PathBuf>) -> Self {
+        Self {
+            conf_path: conf_path.into(),
+        }
+    }
+
+    /// Default system path (env-overridable).
+    pub fn system() -> Self {
+        let path = std::env::var("SIGMAOS_NTP_CONF").unwrap_or_else(|_| "/etc/ntp.conf".into());
+        Self::new(path)
+    }
+
+    pub fn conf_path(&self) -> &Path {
+        &self.conf_path
+    }
+
+    fn read(&self) -> io::Result<String> {
+        match fs::read_to_string(&self.conf_path) {
+            Ok(s) => Ok(s),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn list(&self) -> io::Result<Vec<ServerEntry>> {
+        Ok(parse_conf(&self.read()?))
+    }
+
+    /// Add a server; replaces an existing entry with the same address+port.
+    pub fn add(&self, entry: &ServerEntry) -> io::Result<()> {
+        if !valid_server_addr(&entry.address) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid server address {:?}", entry.address),
+            ));
+        }
+        if entry.port == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid port"));
+        }
+        let mut entries = self.list()?;
+        entries.retain(|e| !(e.address == entry.address && e.port == entry.port));
+        entries.push(entry.clone());
+        self.write(&entries)
+    }
+
+    pub fn remove(&self, address: &str, port: u16) -> io::Result<bool> {
+        let mut entries = self.list()?;
+        let before = entries.len();
+        entries.retain(|e| !(e.address == address && e.port == port));
+        if entries.len() == before {
+            return Ok(false);
+        }
+        self.write(&entries)?;
+        Ok(true)
+    }
+
+    fn write(&self, entries: &[ServerEntry]) -> io::Result<()> {
+        if let Some(parent) = self.conf_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = self.conf_path.with_extension("conf.tmp");
+        fs::write(&tmp, render_conf(entries))?;
+        fs::rename(&tmp, &self.conf_path)
+    }
+}
+
+/// Build a running [`SigmaNTP`] client from stored server entries.
+pub fn client_from_entries(entries: &[ServerEntry]) -> SigmaNTP {
+    let mut client = SigmaNTP::new();
+    client.start();
+    for (i, e) in entries.iter().enumerate() {
+        let id = format!("server{}", i + 1);
+        let mut srv = NtpServer::new(id, e.address.clone(), e.port);
+        if e.prefer {
+            srv = srv.with_state(NtpServerState::Server);
+        }
+        // Duplicate addresses are rejected by add_server; skip on conflict.
+        let _ = client.add_server(srv);
+    }
+    client
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_ntp_item(id: &str, name: &str) -> NtpItem {
-        NtpItem {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn parse_server_lines() {
+        let conf = "# comment\nserver pool.ntp.org\nserver 10.0.0.1 port 8123 prefer\n\
+                    pool 0.debian.pool.ntp.org iburst\nrestrict default\n";
+        let entries = parse_conf(conf);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].address, "pool.ntp.org");
+        assert_eq!(entries[0].port, 123);
+        assert!(!entries[0].prefer);
+        assert_eq!(entries[1].port, 8123);
+        assert!(entries[1].prefer);
+        assert_eq!(entries[2].address, "0.debian.pool.ntp.org");
     }
 
     #[test]
-    fn test_create() {
-        let m = Ntp::new("Ntp");
-        assert_eq!(m.name, "Ntp");
-        assert_eq!(m.ntp_item_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn render_roundtrip() {
+        let entries = vec![
+            ServerEntry {
+                address: "a.example.com".into(),
+                port: 123,
+                prefer: false,
+            },
+            ServerEntry {
+                address: "10.1.2.3".into(),
+                port: 8123,
+                prefer: true,
+            },
+        ];
+        let parsed = parse_conf(&render_conf(&entries));
+        assert_eq!(parsed, entries);
     }
 
     #[test]
-    fn test_add_ntp_item() {
-        let mut m = Ntp::new("Ntp");
-        m.add_ntp_item(sample_ntp_item("a1", "Alpha")).unwrap();
-        assert_eq!(m.ntp_item_count(), 1);
-        assert!(m.get_ntp_item("a1").is_some());
+    fn store_add_remove() {
+        let dir = std::env::temp_dir().join(format!("sntp-{}", std::process::id()));
+        let store = NtpStore::new(dir.join("ntp.conf"));
+        store
+            .add(&ServerEntry {
+                address: "ntp.example.com".into(),
+                port: 123,
+                prefer: false,
+            })
+            .unwrap();
+        store
+            .add(&ServerEntry {
+                address: "10.0.0.5".into(),
+                port: 123,
+                prefer: true,
+            })
+            .unwrap();
+        assert_eq!(store.list().unwrap().len(), 2);
+        // Re-add same address replaces, not duplicates.
+        store
+            .add(&ServerEntry {
+                address: "10.0.0.5".into(),
+                port: 123,
+                prefer: false,
+            })
+            .unwrap();
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(
+            !list
+                .iter()
+                .find(|e| e.address == "10.0.0.5")
+                .unwrap()
+                .prefer
+        );
+        assert!(store.remove("ntp.example.com", 123).unwrap());
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert!(!store.remove("missing", 123).unwrap());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = Ntp::new("Ntp");
-        assert!(m.add_ntp_item(sample_ntp_item("x", "   ")).is_err());
+    fn store_rejects_bad_addr() {
+        let dir = std::env::temp_dir().join(format!("sntp-bad-{}", std::process::id()));
+        let store = NtpStore::new(dir.join("ntp.conf"));
+        let res = store.add(&ServerEntry {
+            address: "bad addr!".into(),
+            port: 123,
+            prefer: false,
+        });
+        assert!(res.is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_duplicate_rejected() {
-        let mut m = Ntp::new("Ntp");
-        m.add_ntp_item(sample_ntp_item("x", "One")).unwrap();
-        assert!(m.add_ntp_item(sample_ntp_item("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = Ntp::new("Ntp");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn client_from_entries_builds() {
+        let entries = vec![ServerEntry {
+            address: "127.0.0.1".into(),
+            port: 123,
+            prefer: false,
+        }];
+        let client = client_from_entries(&entries);
+        assert!(client.is_running());
+        assert_eq!(client.server_count(), 1);
     }
 }
