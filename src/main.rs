@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-ntp CLI — NTP client over the real SNTP backend.
 //!
 //!   ntp servers                  List configured servers
