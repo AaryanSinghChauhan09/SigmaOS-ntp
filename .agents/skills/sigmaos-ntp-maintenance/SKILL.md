@@ -1,6 +1,6 @@
 ---
 name: sigmaos-ntp-maintenance
-description: Maintain SigmaOS-ntp (system): NTP
+description: "Maintain SigmaOS-ntp (system): NTP"
 ---
 
 # SigmaOS-ntp Maintenance & Parity Skill
