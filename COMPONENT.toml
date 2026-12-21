@@ -3,7 +3,7 @@ name = "SigmaOS-ntp"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "NTP"
+description = "SigmaOS-ntp — Localization component for SigmaOS."
 upstream = []
 
 [contract]
