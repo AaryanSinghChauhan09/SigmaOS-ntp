@@ -1,6 +1,6 @@
 # SigmaOS-ntp
 
-- **Description:** SigmaOS-ntp — Localization component for SigmaOS.
+- **Description:** NTP client configuration and SNTP synchronization — ntpd/chrony-style server config with persistent store
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 3 source file(s), ~1044 non-empty LOC
 - **Tests:** `tests/` present

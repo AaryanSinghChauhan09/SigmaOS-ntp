@@ -3,7 +3,7 @@ name = "SigmaOS-ntp"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "SigmaOS-ntp — Localization component for SigmaOS."
+description = "NTP client configuration and SNTP synchronization — ntpd/chrony-style server config with persistent store"
 upstream = []
 
 [contract]
