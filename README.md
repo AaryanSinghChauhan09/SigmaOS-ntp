@@ -1,6 +1,6 @@
 # SigmaOS-ntp
 
-- **Description:** NTP
+- **Description:** SigmaOS-ntp — Localization component for SigmaOS.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 3 source file(s), ~1044 non-empty LOC
 - **Tests:** `tests/` present
