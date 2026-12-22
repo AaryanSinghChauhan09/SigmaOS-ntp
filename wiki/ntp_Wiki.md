@@ -4,7 +4,7 @@ NTP
 
 ## Component contract
 
-- **Provides:** sigmantp
+- **Provides:** `sigmantp`
 - **Maturity:** Implemented
 - **Language:** rust
 
