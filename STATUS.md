@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** NTP
+- **Description:** NTP client configuration and SNTP synchronization — ntpd/chrony-style server config with persistent store
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-ntp` · Version `0.1.0` · Kind `localization` · Category `Localization`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** Yes
