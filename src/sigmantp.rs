@@ -250,6 +250,147 @@ pub fn sync_ntp_time() -> Result<(), String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// SNTP (RFC 4330) client
+// ---------------------------------------------------------------------------
+
+const NTP_PACKET_LEN: usize = 48;
+/// Seconds between the NTP epoch (1900-01-01) and the Unix epoch.
+const NTP_UNIX_EPOCH_DELTA: i64 = 2_208_988_800;
+
+/// Result of a single SNTP exchange.
+#[derive(Debug, Clone, Copy)]
+pub struct SntpReply {
+    /// Server clock offset relative to local clock, in milliseconds.
+    pub offset_ms: i64,
+    /// Round-trip delay, in milliseconds.
+    pub delay_ms: i64,
+    /// Stratum reported by the server.
+    pub stratum: u8,
+}
+
+/// NTP timestamp as fixed-point ticks: `secs << 32 | frac`.
+type NtpTicks = i128;
+
+fn unix_now_ticks() -> NtpTicks {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs() as i64 + NTP_UNIX_EPOCH_DELTA;
+    let frac = ((now.subsec_nanos() as u64) << 32) / 1_000_000_000;
+    ((secs as i128) << 32) | frac as i128
+}
+
+fn read_ntp_ts(b: &[u8], off: usize) -> NtpTicks {
+    // NTP timestamp seconds are UNSIGNED 32-bit (RFC 5905) — values past
+    // 2^31 are normal (NTP seconds passed int32 range in 2036, and the
+    // 1900 epoch offset already puts "now" above 2^31).
+    let secs = u32::from_be_bytes(b[off..off + 4].try_into().unwrap()) as i128;
+    let frac = u32::from_be_bytes(b[off + 4..off + 8].try_into().unwrap()) as i128;
+    (secs << 32) | frac
+}
+
+fn write_ntp_ts(b: &mut [u8], off: usize, ticks: NtpTicks) {
+    let secs = (ticks >> 32) as u32;
+    let frac = (ticks & 0xFFFF_FFFF) as u32;
+    b[off..off + 4].copy_from_slice(&secs.to_be_bytes());
+    b[off + 4..off + 8].copy_from_slice(&frac.to_be_bytes());
+}
+
+/// Query one NTP server and return its clock offset/delay/stratum.
+///
+/// Sends a 48-byte client request (LI=0, VN=3, Mode=3) and computes
+/// the offset as `((t2 - t1) + (t3 - t4)) / 2` per RFC 4330.
+pub fn sntp_query(address: &str, port: u16) -> Result<SntpReply, String> {
+    use std::net::ToSocketAddrs;
+    use std::time::Duration;
+
+    let timeout = Duration::from_secs(3);
+    // Resolve first so we can bind a socket in the destination's address
+    // family — hostnames may resolve to IPv6.
+    let dest_str = format!("{address}:{port}");
+    let dest = dest_str
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {dest_str}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no address for {dest_str}"))?;
+    let bind_addr: &str = if dest.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let sock = std::net::UdpSocket::bind(bind_addr).map_err(|e| format!("bind: {e}"))?;
+    sock.set_read_timeout(Some(timeout))
+        .map_err(|e| format!("set timeout: {e}"))?;
+    sock.set_write_timeout(Some(timeout))
+        .map_err(|e| format!("set timeout: {e}"))?;
+
+    // Build request: version 3, mode 3 (client), transmit timestamp set.
+    let mut req = [0u8; NTP_PACKET_LEN];
+    req[0] = 0x1B; // LI=0, VN=3, Mode=3
+    let t1 = unix_now_ticks();
+    write_ntp_ts(&mut req, 40, t1);
+
+    sock.send_to(&req, dest).map_err(|e| format!("send: {e}"))?;
+
+    let mut resp = [0u8; NTP_PACKET_LEN];
+    let (n, _) = sock
+        .recv_from(&mut resp)
+        .map_err(|e| format!("recv: {e}"))?;
+    if n < NTP_PACKET_LEN {
+        return Err(format!("short NTP reply: {n} bytes"));
+    }
+    let t4 = unix_now_ticks();
+
+    let stratum = resp[1];
+    if stratum == 0 {
+        return Err("Kiss-o'-death or unsynchronized server".into());
+    }
+
+    // t2 = server receive timestamp (offset 32), t3 = server transmit (40).
+    // The server echoes our transmit timestamp at offset 24; use our
+    // recorded t1 (equivalent and immune to middlebox rewriting).
+    let t2 = read_ntp_ts(&resp, 32);
+    let t3 = read_ntp_ts(&resp, 40);
+
+    // offset = ((t2 - t1) + (t3 - t4)) / 2   (in 2^-32 s ticks)
+    let offset_ticks = ((t2 - t1) + (t3 - t4)) / 2;
+    let delay_ticks = (t4 - t1) - (t3 - t2);
+
+    const TICKS_PER_MS: i128 = (1i128 << 32) / 1000;
+    Ok(SntpReply {
+        offset_ms: (offset_ticks / TICKS_PER_MS) as i64,
+        delay_ms: (delay_ticks / TICKS_PER_MS) as i64,
+        stratum,
+    })
+}
+
+/// Best-effort clock step: `date -s @<epoch>` with the local time
+/// shifted by `offset_ms`. No-op (returns false) when the command is
+/// unavailable or the caller lacks privilege — measurement results
+/// are unaffected.
+fn apply_clock_offset(offset_ms: i64) -> bool {
+    use std::time::Duration;
+    let now = std::time::SystemTime::now();
+    let target = if offset_ms >= 0 {
+        now + Duration::from_millis(offset_ms as u64)
+    } else {
+        now.checked_sub(Duration::from_millis((-offset_ms) as u64))
+            .unwrap_or(now)
+    };
+    let epoch = target
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    std::process::Command::new("date")
+        .args(["-s", &format!("@{epoch}")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|st| st.success())
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,145 +537,4 @@ mod tests {
         let result = sync_ntp_time();
         assert!(result.is_ok());
     }
-}
-
-// ---------------------------------------------------------------------------
-// SNTP (RFC 4330) client
-// ---------------------------------------------------------------------------
-
-const NTP_PACKET_LEN: usize = 48;
-/// Seconds between the NTP epoch (1900-01-01) and the Unix epoch.
-const NTP_UNIX_EPOCH_DELTA: i64 = 2_208_988_800;
-
-/// Result of a single SNTP exchange.
-#[derive(Debug, Clone, Copy)]
-pub struct SntpReply {
-    /// Server clock offset relative to local clock, in milliseconds.
-    pub offset_ms: i64,
-    /// Round-trip delay, in milliseconds.
-    pub delay_ms: i64,
-    /// Stratum reported by the server.
-    pub stratum: u8,
-}
-
-/// NTP timestamp as fixed-point ticks: `secs << 32 | frac`.
-type NtpTicks = i128;
-
-fn unix_now_ticks() -> NtpTicks {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = now.as_secs() as i64 + NTP_UNIX_EPOCH_DELTA;
-    let frac = ((now.subsec_nanos() as u64) << 32) / 1_000_000_000;
-    ((secs as i128) << 32) | frac as i128
-}
-
-fn read_ntp_ts(b: &[u8], off: usize) -> NtpTicks {
-    // NTP timestamp seconds are UNSIGNED 32-bit (RFC 5905) — values past
-    // 2^31 are normal (NTP seconds passed int32 range in 2036, and the
-    // 1900 epoch offset already puts "now" above 2^31).
-    let secs = u32::from_be_bytes(b[off..off + 4].try_into().unwrap()) as i128;
-    let frac = u32::from_be_bytes(b[off + 4..off + 8].try_into().unwrap()) as i128;
-    (secs << 32) | frac
-}
-
-fn write_ntp_ts(b: &mut [u8], off: usize, ticks: NtpTicks) {
-    let secs = (ticks >> 32) as u32;
-    let frac = (ticks & 0xFFFF_FFFF) as u32;
-    b[off..off + 4].copy_from_slice(&secs.to_be_bytes());
-    b[off + 4..off + 8].copy_from_slice(&frac.to_be_bytes());
-}
-
-/// Query one NTP server and return its clock offset/delay/stratum.
-///
-/// Sends a 48-byte client request (LI=0, VN=3, Mode=3) and computes
-/// the offset as `((t2 - t1) + (t3 - t4)) / 2` per RFC 4330.
-pub fn sntp_query(address: &str, port: u16) -> Result<SntpReply, String> {
-    use std::net::ToSocketAddrs;
-    use std::time::Duration;
-
-    let timeout = Duration::from_secs(3);
-    // Resolve first so we can bind a socket in the destination's address
-    // family — hostnames may resolve to IPv6.
-    let dest_str = format!("{address}:{port}");
-    let dest = dest_str
-        .to_socket_addrs()
-        .map_err(|e| format!("resolve {dest_str}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("no address for {dest_str}"))?;
-    let bind_addr: &str = if dest.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let sock = std::net::UdpSocket::bind(bind_addr).map_err(|e| format!("bind: {e}"))?;
-    sock.set_read_timeout(Some(timeout))
-        .map_err(|e| format!("set timeout: {e}"))?;
-    sock.set_write_timeout(Some(timeout))
-        .map_err(|e| format!("set timeout: {e}"))?;
-
-    // Build request: version 3, mode 3 (client), transmit timestamp set.
-    let mut req = [0u8; NTP_PACKET_LEN];
-    req[0] = 0x1B; // LI=0, VN=3, Mode=3
-    let t1 = unix_now_ticks();
-    write_ntp_ts(&mut req, 40, t1);
-
-    sock.send_to(&req, dest).map_err(|e| format!("send: {e}"))?;
-
-    let mut resp = [0u8; NTP_PACKET_LEN];
-    let (n, _) = sock
-        .recv_from(&mut resp)
-        .map_err(|e| format!("recv: {e}"))?;
-    if n < NTP_PACKET_LEN {
-        return Err(format!("short NTP reply: {n} bytes"));
-    }
-    let t4 = unix_now_ticks();
-
-    let stratum = resp[1];
-    if stratum == 0 {
-        return Err("Kiss-o'-death or unsynchronized server".into());
-    }
-
-    // t2 = server receive timestamp (offset 32), t3 = server transmit (40).
-    // The server echoes our transmit timestamp at offset 24; use our
-    // recorded t1 (equivalent and immune to middlebox rewriting).
-    let t2 = read_ntp_ts(&resp, 32);
-    let t3 = read_ntp_ts(&resp, 40);
-
-    // offset = ((t2 - t1) + (t3 - t4)) / 2   (in 2^-32 s ticks)
-    let offset_ticks = ((t2 - t1) + (t3 - t4)) / 2;
-    let delay_ticks = (t4 - t1) - (t3 - t2);
-
-    const TICKS_PER_MS: i128 = (1i128 << 32) / 1000;
-    Ok(SntpReply {
-        offset_ms: (offset_ticks / TICKS_PER_MS) as i64,
-        delay_ms: (delay_ticks / TICKS_PER_MS) as i64,
-        stratum,
-    })
-}
-
-/// Best-effort clock step: `date -s @<epoch>` with the local time
-/// shifted by `offset_ms`. No-op (returns false) when the command is
-/// unavailable or the caller lacks privilege — measurement results
-/// are unaffected.
-fn apply_clock_offset(offset_ms: i64) -> bool {
-    use std::time::Duration;
-    let now = std::time::SystemTime::now();
-    let target = if offset_ms >= 0 {
-        now + Duration::from_millis(offset_ms as u64)
-    } else {
-        now.checked_sub(Duration::from_millis((-offset_ms) as u64))
-            .unwrap_or(now)
-    };
-    let epoch = target
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    std::process::Command::new("date")
-        .args(["-s", &format!("@{epoch}")])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|st| st.success())
-        .unwrap_or(false)
 }
