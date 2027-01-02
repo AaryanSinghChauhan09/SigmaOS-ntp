@@ -1,6 +1,7 @@
 ## SigmaOS-ntp
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-ntp — Development Plan
 - [ntp_Wiki](ntp_Wiki.md) — SigmaOS-ntp Component Wiki
 
 ## Fleet
