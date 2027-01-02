@@ -1,0 +1,1 @@
+**SigmaOS-ntp** · [Repository](https://github.com/AaryanSinghChauhan09/SigmaOS-ntp) · [Issues](https://github.com/AaryanSinghChauhan09/SigmaOS-ntp/issues) · [SigmaOS Wiki](https://github.com/AaryanSinghChauhan09/SigmaOS/wiki)
